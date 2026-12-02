@@ -1,6 +1,6 @@
 [package]
 name = "sqlx-mssql-rs"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "Apache-2.0"
 description = "MSSQL driver for SQLx built on Microsoft's mssql-tds TDS implementation."
@@ -51,8 +51,8 @@ derive = ["sqlx-mssql-rs-macros/derive"]
 
 [dependencies]
 sqlx-core = { version = "0.9.0", default-features = false }
-sqlx-mssql-rs-core = { version = "0.1.2", path = "./sqlx-mssql-rs-core", default-features = false }
-sqlx-mssql-rs-macros = { version = "0.1.2", path = "./sqlx-mssql-rs-macros", optional = true }
+sqlx-mssql-rs-core = { version = "0.1.3", path = "./sqlx-mssql-rs-core", default-features = false }
+sqlx-mssql-rs-macros = { version = "0.1.3", path = "./sqlx-mssql-rs-macros", optional = true }
 
 [dev-dependencies]
 bytes = "1"
