@@ -7,11 +7,12 @@ use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 
-use mssql_tds::connection::tds_client::{ResultSet, StatementResult, TdsClient};
+use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementResult, TdsClient};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::sql_string::SqlString;
 use mssql_tds::datatypes::sqltypes::SqlType;
+use mssql_tds::error::{Error as TdsError, TimeoutErrorType};
 use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
 use mssql_tds::message::transaction_management::TransactionIsolationLevel;
 use mssql_tds::query::metadata::ColumnMetadata;
@@ -32,6 +33,20 @@ use crate::{
     MssqlStatement, MssqlTypeInfo, MssqlValue,
 };
 
+/// Maximum time spent cancelling an abandoned query and draining its response.
+///
+/// Recovery runs on the return path, so it must not depend on the server
+/// answering promptly: a query blocked on a lock can otherwise hold the pool
+/// slot after its stream was dropped.
+const RESET_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time spent on a connection health check.
+///
+/// `sqlx-core` calls `ping` when returning a connection to the pool without a
+/// timeout of its own. Bounding it here keeps an unresponsive peer from keeping
+/// the pool slot checked out indefinitely.
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A live connection to SQL Server over TDS.
 pub struct MssqlConnection {
     /// `mssql-tds` owns the transport, login state and result-set cursor. It is
@@ -48,6 +63,8 @@ pub struct MssqlConnection {
     pending_rollback: bool,
     /// Statement logging configuration, copied from the connect options.
     log_settings: LogSettings,
+    /// Optional client-side deadline applied to each command.
+    command_timeout: Option<Duration>,
 }
 
 impl MssqlConnection {
@@ -79,6 +96,7 @@ impl MssqlConnection {
             needs_reset: false,
             pending_rollback: false,
             log_settings: options.log_settings().clone(),
+            command_timeout: options.command_timeout_setting(),
         })
     }
 
@@ -95,15 +113,7 @@ impl MssqlConnection {
 
     /// Issues any work left pending by an earlier dropped stream or transaction.
     pub(crate) async fn drain_pending(&mut self) -> Result<(), sqlx_core::Error> {
-        if self.needs_reset {
-            self.needs_reset = false;
-            self.client.close_query().await.map_err(|error| {
-                sqlx_core::Error::from(database_error_with_context(
-                    error,
-                    "failed to close the previous result set",
-                ))
-            })?;
-        }
+        self.reset_abandoned_query().await?;
 
         if self.pending_rollback {
             self.pending_rollback = false;
@@ -121,12 +131,86 @@ impl MssqlConnection {
         Ok(())
     }
 
+    /// Cancels a query whose stream was dropped before it finished.
+    ///
+    /// Draining the unread response alone has no deadline: if the server is
+    /// blocked (for example on a lock), `close_query` waits as long as the query
+    /// runs. Sending ATTENTION first both stops the server-side request and
+    /// drains the response through its acknowledgement, so recovery is bounded
+    /// by [`RESET_TIMEOUT`]. If the server does not acknowledge, the response
+    /// stream may be desynchronized, so the transport is retired rather than
+    /// reused.
+    async fn reset_abandoned_query(&mut self) -> Result<(), sqlx_core::Error> {
+        if !self.needs_reset {
+            return Ok(());
+        }
+
+        // Clear first: if recovery is interrupted or fails, the connection is
+        // either retired or discarded by the pool, never reset twice.
+        self.needs_reset = false;
+
+        if !self.client.has_open_batch() {
+            // Nothing to drain; this just resets the cursor state.
+            return self.client.close_query().await.map_err(|error| {
+                sqlx_core::Error::from(database_error_with_context(
+                    error,
+                    "failed to close the previous result set",
+                ))
+            });
+        }
+
+        match self.client.send_attention_with_timeout(RESET_TIMEOUT).await {
+            // `send_attention_with_timeout` drains through DONE_ATTN and resets
+            // the client's cursor state on success.
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                self.retire_after_failed_reset().await;
+                Err(sqlx_core::Error::from(database_error_with_context(
+                    TdsError::TimeoutError(TimeoutErrorType::String(format!(
+                        "server did not acknowledge cancellation within {}s",
+                        RESET_TIMEOUT.as_secs()
+                    ))),
+                    "failed to cancel the previous result set",
+                )))
+            }
+            Err(error) => {
+                self.retire_after_failed_reset().await;
+                Err(sqlx_core::Error::from(database_error_with_context(
+                    error,
+                    "failed to cancel the previous result set",
+                )))
+            }
+        }
+    }
+
+    /// Closes a transport that could not be resynchronized.
+    ///
+    /// The TDS transport marks itself dead when ATTENTION fails, but closing the
+    /// socket promptly releases the server-side session. The close is bounded
+    /// too: a peer that stopped reading can stall the TLS shutdown.
+    async fn retire_after_failed_reset(&mut self) {
+        let _ = tokio::time::timeout(RESET_TIMEOUT, self.client.close_connection()).await;
+    }
+
+    /// Per-command options derived from the connect options.
+    fn execute_options(&self) -> ExecuteOptions<'static> {
+        ExecuteOptions {
+            timeout: self.command_timeout.and_then(command_timeout_secs),
+            ..ExecuteOptions::default()
+        }
+    }
+
     pub(crate) async fn begin_transaction(&mut self) -> Result<(), sqlx_core::Error> {
         self.drain_pending().await?;
 
         if self.transaction_depth == 0 {
+            let options = self.execute_options();
             self.client
-                .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                .begin_transaction_with_options(
+                    TransactionIsolationLevel::ReadCommitted,
+                    None,
+                    options,
+                )
                 .await
         } else {
             // SQL Server has no real nested transactions. Nesting is emulated
@@ -325,9 +409,10 @@ impl MssqlConnection {
     ) -> Result<(Vec<ColumnMetadata>, Vec<Vec<ColumnValues>>), sqlx_core::Error> {
         self.drain_pending().await?;
 
+        let options = self.execute_options();
         let result = self
             .client
-            .execute_sp_executesql(sql.to_owned(), params, ())
+            .execute_sp_executesql(sql.to_owned(), params, options)
             .await
             .map_err(|error| {
                 sqlx_core::Error::from(database_error_with_context(
@@ -443,8 +528,9 @@ impl MssqlConnection {
     async fn execute_simple(&mut self, sql: &'static str) -> Result<(), sqlx_core::Error> {
         self.drain_pending().await?;
 
+        let options = self.execute_options();
         self.client
-            .execute(sql.to_owned(), ())
+            .execute(sql.to_owned(), options)
             .await
             .map_err(|error| {
                 sqlx_core::Error::from(database_error_with_context(error, "query failed"))
@@ -465,6 +551,7 @@ impl std::fmt::Debug for MssqlConnection {
             .field("transaction_depth", &self.transaction_depth)
             .field("needs_reset", &self.needs_reset)
             .field("pending_rollback", &self.pending_rollback)
+            .field("command_timeout", &self.command_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -505,6 +592,19 @@ impl Drop for ResetGuard<'_> {
             *self.flag = true;
         }
     }
+}
+
+/// Converts a configured timeout to the whole seconds `mssql-tds` accepts.
+///
+/// Sub-second values are rounded up so they do not silently become "unlimited"
+/// (`Some(0)` means no deadline in TDS). Zero stays `None`, the same as the
+/// default.
+fn command_timeout_secs(timeout: Duration) -> Option<u32> {
+    let seconds = timeout
+        .as_secs()
+        .saturating_add(u64::from(timeout.subsec_nanos() > 0));
+    let seconds = u32::try_from(seconds).unwrap_or(u32::MAX);
+    (seconds > 0).then_some(seconds)
 }
 
 /// Rewrites `?` markers and builds the RPC parameters for `sp_executesql`.
@@ -617,9 +717,10 @@ impl MssqlConnection {
     ) -> Result<Vec<Vec<MssqlValue>>, sqlx_core::Error> {
         self.drain_pending().await?;
 
+        let options = self.execute_options();
         let result = self
             .client
-            .execute(sql.to_owned(), ())
+            .execute(sql.to_owned(), options)
             .await
             .map_err(|error| {
                 sqlx_core::Error::from(database_error_with_context(error, "query failed"))
@@ -674,9 +775,10 @@ impl MssqlConnection {
     pub(crate) async fn exec_sql(&mut self, sql: &str) -> Result<(), sqlx_core::Error> {
         self.drain_pending().await?;
 
+        let options = self.execute_options();
         let mut result = self
             .client
-            .execute(sql.to_owned(), ())
+            .execute(sql.to_owned(), options)
             .await
             .map_err(|error| {
                 sqlx_core::Error::from(database_error_with_context(error, "query failed"))
@@ -805,7 +907,19 @@ impl Connection for MssqlConnection {
         // just moved to the heap.
         let ping: Pin<Box<dyn Future<Output = Result<(), sqlx_core::Error>> + Send + '_>> =
             Box::pin(self.execute_simple("SELECT 1"));
-        ping.await
+
+        // `sqlx-core` calls this on the return path without its own deadline.
+        // A peer that stopped reading must not keep the pool slot checked out.
+        match tokio::time::timeout(PING_TIMEOUT, ping).await {
+            Ok(result) => result,
+            Err(_elapsed) => Err(sqlx_core::Error::from(database_error_with_context(
+                TdsError::TimeoutError(TimeoutErrorType::String(format!(
+                    "ping did not complete within {}s",
+                    PING_TIMEOUT.as_secs()
+                ))),
+                "connection ping timed out",
+            ))),
+        }
     }
 
     fn begin(
@@ -862,35 +976,19 @@ impl<'c> Executor<'c> for &'c mut MssqlConnection {
             async_stream::try_stream! {
                 let arguments = arguments?;
 
+                // Recover from a previously abandoned stream or transaction
+                // before sending anything new down the connection. A dropped
+                // stream is cancelled with ATTENTION under a deadline rather
+                // than drained unboundedly.
+                self.drain_pending().await?;
+
+                let options = self.execute_options();
                 let MssqlConnection {
                     client,
                     needs_reset,
-                    pending_rollback,
                     log_settings,
                     ..
                 } = self;
-
-                // Recover from a previously abandoned stream or transaction
-                // before sending anything new down the connection.
-                if *needs_reset {
-                    *needs_reset = false;
-                    client.close_query().await.map_err(|error| {
-                        sqlx_core::Error::from(database_error_with_context(
-                            error,
-                            "failed to close the previous result set",
-                        ))
-                    })?;
-                }
-
-                if *pending_rollback {
-                    *pending_rollback = false;
-                    client.rollback_transaction(None, None).await.map_err(|error| {
-                        sqlx_core::Error::from(database_error_with_context(
-                            error,
-                            "failed to roll back the abandoned transaction",
-                        ))
-                    })?;
-                }
 
                 log_statement(log_settings, sql.as_str());
 
@@ -898,9 +996,9 @@ impl<'c> Executor<'c> for &'c mut MssqlConnection {
                 let started = Instant::now();
 
                 let mut result = if params.is_empty() {
-                    client.execute(rewritten_sql, ()).await
+                    client.execute(rewritten_sql, options).await
                 } else {
-                    client.execute_sp_executesql(rewritten_sql, params, ()).await
+                    client.execute_sp_executesql(rewritten_sql, params, options).await
                 }
                 .map_err(|error| {
                     sqlx_core::Error::from(database_error_with_context(error, "query failed"))
@@ -1036,5 +1134,23 @@ impl<'c> Executor<'c> for &'c mut MssqlConnection {
                 nullable,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::command_timeout_secs;
+
+    #[test]
+    fn zero_command_timeout_means_unlimited() {
+        assert_eq!(command_timeout_secs(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn sub_second_command_timeouts_round_up() {
+        assert_eq!(command_timeout_secs(Duration::from_millis(1)), Some(1));
+        assert_eq!(command_timeout_secs(Duration::from_millis(1500)), Some(2));
     }
 }

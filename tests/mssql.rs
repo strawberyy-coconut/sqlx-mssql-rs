@@ -10,6 +10,7 @@
 //! run against a shared server.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use sqlx_core::Either;
@@ -22,7 +23,9 @@ use sqlx_core::row::Row;
 use sqlx_core::sql_str::{AssertSqlSafe, SqlSafeStr};
 use sqlx_core::statement::Statement;
 
-use sqlx_mssql_rs::{MssqlConnectOptions, MssqlConnection, MssqlEncryption, MssqlPool};
+use sqlx_mssql_rs::{
+    MssqlConnectOptions, MssqlConnection, MssqlEncryption, MssqlPool, MssqlPoolOptions,
+};
 
 fn database_url() -> String {
     std::env::var("DATABASE_URL").unwrap_or_else(|_| {
@@ -490,6 +493,52 @@ async fn early_dropped_stream_leaves_connection_usable() {
 
     drop_table(&mut conn, &table).await;
     conn.close().await.unwrap();
+}
+
+/// A dropped stream must cancel the server-side query rather than waiting for
+/// it to finish before returning the connection to the pool.
+#[tokio::test]
+async fn dropped_stream_is_cancelled_before_the_query_finishes() {
+    let pool = MssqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url())
+        .await
+        .expect("failed to create pool");
+
+    {
+        // The first statement returns a row; the second keeps the server busy
+        // long enough that an unbounded drain would be obvious.
+        let mut stream = query("SELECT 1; WAITFOR DELAY '00:00:30'").fetch(&pool);
+        let _ = stream
+            .next()
+            .await
+            .expect("stream ended")
+            .expect("stream failed");
+
+        // Dropping the stream returns the connection to the pool, which pings
+        // it. The abandoned batch must be cancelled within the ping deadline.
+    }
+
+    let started = Instant::now();
+    let mut conn = tokio::time::timeout(Duration::from_secs(10), pool.acquire())
+        .await
+        .expect("pool slot was not released after the dropped stream")
+        .expect("failed to re-acquire the connection");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "pool took too long to recover: {:?}",
+        started.elapsed()
+    );
+
+    let value: i32 = query_scalar("SELECT 1")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("connection should remain usable");
+    assert_eq!(value, 1);
+
+    drop(conn);
+    pool.close().await;
 }
 
 /// Temporal values need their type integration enabled.

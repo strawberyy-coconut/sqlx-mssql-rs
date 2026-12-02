@@ -55,11 +55,13 @@ sqlx-mssql-rs-core = { version = "0.1.2", path = "./sqlx-mssql-rs-core", default
 sqlx-mssql-rs-macros = { version = "0.1.2", path = "./sqlx-mssql-rs-macros", optional = true }
 
 [dev-dependencies]
+bytes = "1"
 chrono = { version = "0.4.34", default-features = false, features = ["std", "clock"] }
 futures-util = "0.3.32"
 geo-types = "0.7"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 log = "0.4"
+mssql-mock-tds = "0.3"
 time = "0.3"
-tokio = { version = "1.25.0", features = ["macros", "rt", "rt-multi-thread"] }
+tokio = { version = "1.25.0", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 sqlx = { version = "0.9.0", default-features = false, features = ["macros"] }

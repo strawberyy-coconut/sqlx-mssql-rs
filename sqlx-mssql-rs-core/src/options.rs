@@ -68,6 +68,7 @@ impl MssqlEncryption {
 /// | `host_name_in_cert` | CN or SAN expected in the server certificate |
 /// | `application_name` | Application name reported to the server |
 /// | `connect_timeout` | Connection timeout in seconds |
+/// | `command_timeout` | Per-command timeout in seconds; `0` disables it |
 #[derive(Clone)]
 pub struct MssqlConnectOptions {
     host: String,
@@ -81,6 +82,7 @@ pub struct MssqlConnectOptions {
     host_name_in_cert: Option<String>,
     application_name: Option<String>,
     connect_timeout: Option<Duration>,
+    command_timeout: Option<Duration>,
     log_settings: LogSettings,
 }
 
@@ -96,6 +98,7 @@ impl Debug for MssqlConnectOptions {
             .field("encryption", &self.encryption)
             .field("trust_server_certificate", &self.trust_server_certificate)
             .field("server_certificate", &self.server_certificate)
+            .field("command_timeout", &self.command_timeout)
             .finish()
     }
 }
@@ -116,6 +119,7 @@ impl Default for MssqlConnectOptions {
             host_name_in_cert: None,
             application_name: None,
             connect_timeout: None,
+            command_timeout: None,
             log_settings: LogSettings::default(),
         }
     }
@@ -179,6 +183,21 @@ impl MssqlConnectOptions {
     pub fn connect_timeout(&mut self, timeout: Duration) -> &mut Self {
         self.connect_timeout = Some(timeout);
         self
+    }
+
+    /// Sets the per-command timeout.
+    ///
+    /// Applies to queries, statement execution and beginning a transaction.
+    /// [`Duration::ZERO`] disables the client-side deadline, which is the
+    /// default.
+    pub fn command_timeout(&mut self, timeout: Duration) -> &mut Self {
+        self.command_timeout = Some(timeout);
+        self
+    }
+
+    /// The configured per-command timeout, if any.
+    pub(crate) fn command_timeout_setting(&self) -> Option<Duration> {
+        self.command_timeout
     }
 
     /// Sets how the connection encrypts its traffic.
@@ -304,6 +323,15 @@ impl FromStr for MssqlConnectOptions {
                     })?;
                     options.connect_timeout = Some(Duration::from_secs(seconds));
                 }
+                "command_timeout" => {
+                    let seconds: u64 = value.parse().map_err(|_| {
+                        Error::Configuration(
+                            format!("`command_timeout` must be a whole number of seconds, got `{value}`")
+                                .into(),
+                        )
+                    })?;
+                    options.command_timeout = Some(Duration::from_secs(seconds));
+                }
                 // Unknown parameters are ignored so that a URL can carry
                 // settings meant for other drivers.
                 _ => {}
@@ -406,6 +434,7 @@ impl sqlx_core::connection::ConnectOptions for MssqlConnectOptions {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::time::Duration;
 
     use super::{MssqlConnectOptions, MssqlEncryption};
 
@@ -593,5 +622,39 @@ mod tests {
             Some(Path::new("/etc/ssl/server.pem"))
         );
         assert_eq!(encryption.host_name_in_cert.as_deref(), Some("db.example"));
+    }
+
+    #[test]
+    fn parses_the_command_timeout_parameter() {
+        let options: MssqlConnectOptions = "mssql://sa:secret@localhost/master?command_timeout=15"
+            .parse()
+            .expect("URL should parse");
+
+        assert_eq!(
+            options.command_timeout_setting(),
+            Some(Duration::from_secs(15))
+        );
+    }
+
+    #[test]
+    fn command_timeout_builder_stores_the_value() {
+        let mut options: MssqlConnectOptions = "mssql://sa:secret@localhost/master"
+            .parse()
+            .expect("URL should parse");
+        options.command_timeout(Duration::from_millis(1500));
+
+        assert_eq!(
+            options.command_timeout_setting(),
+            Some(Duration::from_millis(1500))
+        );
+    }
+
+    #[test]
+    fn rejects_a_non_numeric_command_timeout() {
+        let error = "mssql://sa:secret@localhost/master?command_timeout=soon"
+            .parse::<MssqlConnectOptions>()
+            .expect_err("a non-numeric timeout should be rejected");
+
+        assert!(error.to_string().contains("`command_timeout` must be"));
     }
 }

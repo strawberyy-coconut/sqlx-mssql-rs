@@ -62,6 +62,7 @@ Port 1433 is assumed when omitted.
 | `host_name_in_cert=...` | CN or SAN expected in the server certificate |
 | `application_name=...` | Application name reported to the server |
 | `connect_timeout=15` | Connection timeout, in seconds |
+| `command_timeout=30` | Per-command timeout, in seconds; `0` disables it |
 | `database=...` | Database name, overriding the URL path |
 
 ### Builder methods
@@ -76,7 +77,8 @@ let mut options = MssqlConnectOptions::from_str("mssql://localhost/testdb")?;
 options.encrypt(true)
        .trust_certificate(true)
        .application_name("my-app")
-       .connect_timeout(Duration::from_secs(15));
+       .connect_timeout(Duration::from_secs(15))
+       .command_timeout(Duration::from_secs(30));
 let conn = options.connect().await?;
 ```
 
